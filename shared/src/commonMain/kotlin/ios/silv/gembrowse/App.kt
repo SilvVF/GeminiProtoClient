@@ -4,9 +4,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
@@ -21,10 +23,16 @@ import coil3.ImageLoader
 import coil3.compose.setSingletonImageLoaderFactory
 import coil3.request.crossfade
 
+@OptIn(DependencyAccessor::class)
 @ExperimentalMaterial3Api
 @Composable
-@Preview
-fun App() {
+fun App(
+    tabDao: TabDao = commonDeps.tabDao
+) {
+    LaunchedEffect(Unit) {
+        tabDao.clearIncognitoTabs()
+    }
+
     setSingletonImageLoaderFactory { context ->
         ImageLoader.Builder(context)
             .crossfade(true)
@@ -37,52 +45,60 @@ fun App() {
     val settingsState = settingsPresenter(settingsEvents, stack)
 
     MaterialTheme(
-        colorScheme = when(settingsState.theme) {
+        colorScheme = when (settingsState.theme) {
             Theme.Light -> lightColorScheme()
             Theme.Dark -> darkColorScheme()
-            Theme.System -> if(isSystemInDarkTheme()) {
+            Theme.System -> if (isSystemInDarkTheme()) {
                 darkColorScheme()
             } else {
                 lightColorScheme()
             }
         }
     ) {
-        NavDisplay(
-            backStack = stack.items,
-            onBack = { stack.pop() },
-            entryDecorators = listOf(
-                rememberSaveableStateHolderNavEntryDecorator(),
-                rememberViewModelStoreNavEntryDecorator()
-            ),
-            sceneStrategies = listOf(
-                SearchBarSceneStrategy(stack)
-            ),
-            entryProvider = entryProvider {
-                entry<HistoryRoute> {
-                    val events = rememberEventFlow<HistoryEvent>()
-                    val state = historyPresenter(stack, events)
-                    HistoryScreen(state, events, stack)
-                }
-                entry<SettingsRoute> {
-                    SettingsContent(settingsState, settingsEvents)
-                }
-                entry<HomeRoute>(
-                    metadata = mapOf(SearchBarSceneStrategy.BOTTOM_BAR_KEY to true)
-                ) {
-                    val events = rememberEventFlow<HomeEvent>()
-                    val state = homePresenter(stack, events)
+        Surface {
+            NavDisplay(
+                backStack = stack.items,
+                onBack = { stack.pop() },
+                entryDecorators = listOf(
+                    rememberSaveableStateHolderNavEntryDecorator(),
+                    rememberViewModelStoreNavEntryDecorator()
+                ),
+                sceneStrategies = listOf(
+                    SearchBarSceneStrategy(stack)
+                ),
+                entryProvider = entryProvider {
+                    entry<HistoryRoute> {
+                        val events = rememberEventFlow<HistoryEvent>()
+                        val state = historyPresenter(stack, events)
+                        HistoryScreen(state, events, stack)
+                    }
+                    entry<SettingsRoute> {
+                        SettingsContent(settingsState, settingsEvents)
+                    }
+                    entry<HomeRoute>(
+                        metadata = mapOf(SearchBarSceneStrategy.BOTTOM_BAR_KEY to true)
+                    ) {
+                        val events = rememberEventFlow<HomeEvent>()
+                        val state = homePresenter(stack, events)
 
-                    HomeContent(events, stack, state)
+                        HomeContent(events, stack, state)
+                    }
+                    entry<TabRoute>(
+                        metadata = mapOf(SearchBarSceneStrategy.BOTTOM_BAR_KEY to true)
+                    ) { key ->
+                        val events = rememberEventFlow<PageEvent>()
+                        val pageState = pagePresenter(stack, events, key.id)
+                        PageContent(pageState, events)
+                    }
+                    entry<BookmarkRoute> { key ->
+                        val events = rememberEventFlow<BookmarkEvent>()
+                        val state = bookmarkPresenter(stack, events, key.folderId)
+
+                        BookmarkScreen(stack, state, events)
+                    }
                 }
-                entry<TabRoute>(
-                    metadata = mapOf(SearchBarSceneStrategy.BOTTOM_BAR_KEY to true)
-                ) { key ->
-                    val events = rememberEventFlow<PageEvent>()
-                    val pageState = pagePresenter(stack, events, key.id)
-                    PageContent(pageState, events)
-                }
-            }
-        )
+            )
+        }
     }
 }
 

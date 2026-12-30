@@ -34,6 +34,9 @@ data class TabRoute(val id: Long) : Route
 @Serializable
 data object HistoryRoute: Route
 
+@Serializable
+data class BookmarkRoute(val folderId: Long? = null): Route
+
 @Composable
 inline fun <reified Item : Any> rememberStateStack(
     items: List<Item>,

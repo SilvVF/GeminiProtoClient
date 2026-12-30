@@ -3,11 +3,9 @@
 package ios.silv.gembrowse
 
 import androidx.compose.runtime.Stable
-import androidx.paging.PagingSource
 import androidx.room3.ColumnInfo
 import androidx.room3.ConstructedBy
 import androidx.room3.Dao
-import androidx.room3.DaoReturnTypeConverters
 import androidx.room3.Database
 import androidx.room3.Embedded
 import androidx.room3.Entity
@@ -20,7 +18,6 @@ import androidx.room3.Query
 import androidx.room3.RoomDatabase
 import androidx.room3.RoomDatabaseConstructor
 import androidx.room3.Transaction
-import androidx.room3.paging.PagingSourceDaoReturnTypeConverter
 import androidx.room3.withWriteTransaction
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import kotlinx.coroutines.Dispatchers
@@ -52,11 +49,10 @@ expect object AppDatabaseConstructor : RoomDatabaseConstructor<AppDatabase> {
         BookmarkFolderEntity::class,
         BookmarkEntity::class
     ],
-    version = 4,
+    version = 1,
     exportSchema = true
 )
 @ConstructedBy(AppDatabaseConstructor::class)
-@DaoReturnTypeConverters(PagingSourceDaoReturnTypeConverter::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun getPageDao(): PageDao
     abstract fun getTabDao(): TabDao
@@ -81,7 +77,6 @@ data class TabEntity(
     val lastAccessedAt: Long,
     val thumbnailUpdatedAt: Long? = null,
     /** Incognito tabs never write history, thumbnails or cache, and are purged on app start. */
-    @ColumnInfo(defaultValue = "0")
     val isIncognito: Boolean = false,
 )
 
@@ -305,7 +300,7 @@ interface BookmarkDao {
 
     /** Star-button behavior. Returns true if the page is bookmarked afterwards. */
     @Transaction
-    suspend fun toggle(url: String, title: String?, folderId: Long? = null, now: Long): Boolean {
+    suspend fun toggle(url: String, title: String?, folderId: Long? = null, now: Long = nowSeconds()): Boolean {
         if (deleteByUrl(url) > 0) return false
         add(url, title, folderId, now)
         return true
@@ -356,7 +351,7 @@ interface BookmarkDao {
     suspend fun nextFolderOrder(): Int
 
     @Transaction
-    suspend fun createFolder(name: String, now: Long): Long =
+    suspend fun createFolder(name: String, now: Long = nowSeconds()): Long =
         insertFolder(BookmarkFolderEntity(name = name, sortOrder = nextFolderOrder(), createdAt = now))
 
     @Query("UPDATE bookmark_folder SET name = :name WHERE id = :id")
@@ -400,6 +395,9 @@ interface TabDao {
 
     @Insert
     suspend fun insert(tab: TabEntity): Long
+
+    @Query("DELETE FROM tab WHERE isIncognito")
+    suspend fun clearIncognitoTabs()
 
     @Query("SELECT * FROM tab WHERE id = :id LIMIT 1")
     suspend fun selectTabById(id: Long): TabEntity?
@@ -445,6 +443,8 @@ data class VisitRow(
     val title: String?,
 )
 
+data class DayCountRow(val day: String, val count: Int)
+
 @Dao
 interface HistoryDao {
 
@@ -467,6 +467,19 @@ interface HistoryDao {
         now: Long,
     )
 
+    // inside HistoryDao
+    @Query(
+        """
+    SELECT date(v.visitedAt, 'unixepoch', 'localtime') AS day, COUNT(*) AS count
+    FROM visit v JOIN history h ON h.id = v.historyId
+    WHERE h.searchKey LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+       OR h.title     LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+    GROUP BY day
+    ORDER BY day DESC
+"""
+    )
+    fun observeDayCounts(escapedQuery: String): Flow<List<DayCountRow>>
+
     @Query("SELECT id FROM history WHERE url = :url")
     suspend fun historyIdForUrl(url: String): Long?
 
@@ -487,17 +500,46 @@ interface HistoryDao {
         return historyId
     }
 
+    /**
+     * Keyset page going down the newest-first list: up to [limit] visits strictly older than
+     * (visitedAt, visitId), newest first. Pass escapeLike(userInput), or "" to match everything.
+     *
+     * The `<=` term gives SQLite a range to seek to on the visitedAt index; the OR breaks ties.
+     * CROSS JOIN keeps visit as the outer loop, so rows come out of that index already sorted.
+     */
     @Query(
         """
         SELECT v.id AS visitId, v.visitedAt AS visitedAt,
                h.id AS historyId, h.url AS url, h.title AS title
-        FROM visit v JOIN history h ON h.id = v.historyId
-        WHERE h.searchKey LIKE '%' || :escapedQuery || '%' ESCAPE '\'
-           OR h.title     LIKE '%' || :escapedQuery || '%' ESCAPE '\'
-        ORDER BY v.visitedAt DESC
+        FROM visit v CROSS JOIN history h ON h.id = v.historyId
+        WHERE v.visitedAt <= :visitedAt
+          AND (v.visitedAt < :visitedAt OR v.id < :visitId)
+          AND (h.searchKey LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+            OR h.title     LIKE '%' || :escapedQuery || '%' ESCAPE '\')
+        ORDER BY v.visitedAt DESC, v.id DESC
+        LIMIT :limit
     """
     )
-    fun pagingVisitsMatching(escapedQuery: String = ""): PagingSource<Int, VisitRow>
+    suspend fun visitsOlder(escapedQuery: String, visitedAt: Long, visitId: Long, limit: Int): List<VisitRow>
+
+    /**
+     * The other direction: up to [limit] visits strictly newer than (visitedAt, visitId).
+     * Returned OLDEST first so LIMIT keeps the rows nearest the key; the caller reverses them.
+     */
+    @Query(
+        """
+        SELECT v.id AS visitId, v.visitedAt AS visitedAt,
+               h.id AS historyId, h.url AS url, h.title AS title
+        FROM visit v CROSS JOIN history h ON h.id = v.historyId
+        WHERE v.visitedAt >= :visitedAt
+          AND (v.visitedAt > :visitedAt OR v.id > :visitId)
+          AND (h.searchKey LIKE '%' || :escapedQuery || '%' ESCAPE '\'
+            OR h.title     LIKE '%' || :escapedQuery || '%' ESCAPE '\')
+        ORDER BY v.visitedAt ASC, v.id ASC
+        LIMIT :limit
+    """
+    )
+    suspend fun visitsNewer(escapedQuery: String, visitedAt: Long, visitId: Long, limit: Int): List<VisitRow>
 
     @Query("SELECT * FROM history ORDER BY lastVisitedAt DESC LIMIT :limit")
     fun observeRecent(limit: Int): Flow<List<HistoryEntity>>
@@ -631,6 +673,13 @@ interface PageDao {
 }
 
 private fun nowSeconds() = Clock.System.now().epochSeconds
+
+/**
+ * Emits once on collection and again after writes to visit or history.
+ * VisitPagingSource is hand-written, so collect this and invalidate it.
+ */
+fun AppDatabase.visitChanges(): Flow<Set<String>> =
+    invalidationTracker.createFlow("visit", "history")
 
 suspend fun AppDatabase.recordVisitOnce(pageId: Long, url: String, title: String?) {
     val pageDao = getPageDao()

@@ -1,8 +1,10 @@
 package ios.silv.gembrowse
 
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,12 +12,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -62,7 +68,6 @@ import coil3.compose.AsyncImage
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
 import ios.silv.gembrowse.PageEvent.*
-import ios.silv.gembrowse.Settings.Companion.Keys
 import ios.silv.libgemini.gemini.ContentNode
 import ios.silv.libgemini.gemini.GeminiClient
 import ios.silv.libgemini.gemini.GeminiCode
@@ -82,7 +87,6 @@ import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlin.collections.orEmpty
-import kotlin.collections.take
 import kotlin.reflect.KClass
 import kotlin.time.Duration.Companion.seconds
 
@@ -102,9 +106,26 @@ private suspend fun GeminiClient.loadPage(
             )
         }
     }, onFailure = {
+        // a cancelled load is not a failed load
+        if (it is CancellationException) throw it
         logcat { it.asLog() }
         PageLoad.Error(it.message.orEmpty())
     })
+}
+
+// Gemini sends input as the whole query string, percent-encoded as UTF-8
+private fun inputUrl(url: String, input: String): String {
+    val base = url.substringBefore('#').substringBefore('?')
+    val query = input.encodeToByteArray().joinToString("") { byte ->
+        val code = byte.toInt() and 0xFF
+        val char = code.toChar()
+        if (char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9' || char in "-._~") {
+            char.toString()
+        } else {
+            "%" + code.toString(16).uppercase().padStart(2, '0')
+        }
+    }
+    return "$base?$query"
 }
 
 @OptIn(DependencyAccessor::class)
@@ -145,44 +166,68 @@ fun pagePresenter(
 
     var page by retain { mutableStateOf<PageLoad>(PageLoad.Idle) }
     val activePage = active?.page
-    val url = active?.page?.baseUrl
 
     var refreshing by retain { mutableStateOf(false) }
-    var refreshCount by retain(url) { mutableIntStateOf(0) }
+    var refreshRequest by retain { mutableIntStateOf(0) }
+    var handledRefresh by retain { mutableIntStateOf(0) }
+    val isIncognito by derivedStateOf { active?.tab?.isIncognito ?: false }
 
-    LaunchedEffect(activePage?.id, url, refreshCount) {
+    // Keyed on the requested url, so saving a redirect's resolvedUrl doesn't reload the page
+    LaunchedEffect(waitingForTabState, activePage?.id, activePage?.url, refreshRequest) {
         if (waitingForTabState) return@LaunchedEffect
         if (activePage == null) {
-            page = PageLoad.Error("no active page"); return@LaunchedEffect
+            refreshing = false
+            page = PageLoad.Error("no active page")
+            return@LaunchedEffect
         }
 
-        page = PageLoad.Ready.Loading(activePage)
-        refreshing = true
-        try {
-            val result = client.loadPage(activePage, refreshCount > 0)
-            page = result
+        val loaded = (page as? PageLoad.Ready.Done)?.takeIf {
+            it.page.id == activePage.id && it.page.url == activePage.url
+        }
+        val forced = refreshRequest != handledRefresh
+        handledRefresh = refreshRequest
 
+        // Re-entering composition with this page already loaded
+        if (loaded != null && !forced) {
+            refreshing = false
+            return@LaunchedEffect
+        }
+
+        // A refresh keeps the old content on screen under the pull indicator
+        refreshing = loaded != null
+        if (loaded == null) {
+            input = ""
+            page = PageLoad.Ready.Loading(activePage)
+        }
+
+        try {
+            val result = client.loadPage(activePage, forced)
+            page = result
+            refreshing = false
+            logcat { result.toString() }
             if (result is PageLoad.Ready.Done) {
                 suspendRunCatching {
+                    logcat { "updating resolvedUrl for page:${activePage.id}" }
                     pageDao.updateResolvedUrl(
                         activePage.id,
                         resolvedUrl = result.page.resolvedUrl,
                     )
-                    if (active?.tab?.isIncognito != true) {
+                    if (!isIncognito) {
+                        logcat { "recording history for page:${activePage.id}" }
                         db.recordVisitOnce(
                             activePage.id,
                             result.page.baseUrl,
                             result.page.title,
                         )
+                        logcat { "recorded history for page:${activePage.id}" }
                     }
                 }.onFailureLog()
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            page = PageLoad.Error(e.message.orEmpty())
-        } finally {
             refreshing = false
+            page = PageLoad.Error(e.message.orEmpty())
         }
     }
 
@@ -191,22 +236,21 @@ fun pagePresenter(
             is OnInputChanged -> input = event.input
             Refresh -> {
                 logcat { "refreshing" }
-                refreshCount += 1
+                refreshRequest += 1
             }
 
             is Submit -> {
-                db.navigate(
-                    tabId,
-                    event.url + "?query=${input}"
-                )
+                db.navigate(tabId, inputUrl(event.url, input))
             }
 
             is PreviewSaved -> {
-                logcat { "writing preview to cache ${event.page.tabId}" }
-                previewCache.write(
-                    url = event.page.url, bitmap = event.bitmap
-                ).onSuccess {
-                    tabDao.updateThumbnailUpdatedAt(event.page.tabId)
+                if (!isIncognito) {
+                    logcat { "writing preview to cache ${event.page.tabId}" }
+                    previewCache.write(
+                        url = event.page.url, bitmap = event.bitmap
+                    ).onSuccess {
+                        tabDao.updateThumbnailUpdatedAt(event.page.tabId)
+                    }
                 }
             }
 
@@ -235,9 +279,11 @@ fun pagePresenter(
 
     return PageState(
         tab = active?.tab,
+        input = input,
         page = page,
         loading = waitingForTabState,
-        error = error
+        error = error,
+        refreshing = refreshing,
     )
 }
 
@@ -295,14 +341,14 @@ fun PageContent(
 
     if (pageState.error != null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Failed to load tab")
+            TerminalError(pageState.error)
         }
         return
     }
 
     if (pageState.tab == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
+            TerminalLoading("$ open tab")
         }
         return
     }
@@ -315,20 +361,35 @@ fun PageContent(
 
     when (val page = pageState.page) {
         is PageLoad.Error -> {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(page.message)
+            PullToRefreshBox(
+                isRefreshing = pageState.refreshing,
+                onRefresh = { events.tryEmit(Refresh) },
+                modifier = Modifier.fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Top)),
+            ) {
+                // scrollable so that pull to refresh can receive the gesture
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    TerminalError(page.message)
+                    TextButton(
+                        onClick = { events.tryEmit(Refresh) },
+                        shape = RectangleShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("retry", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
         }
 
         PageLoad.Idle -> {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                TerminalLoading("$ open tab")
             }
         }
 
         is PageLoad.Ready.Done.Input -> {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                PageInputContent(page, events)
+                PageInputContent(page, pageState.input, events)
             }
         }
 
@@ -347,19 +408,65 @@ fun PageContent(
     }
 }
 
+@Composable
+private fun TerminalLoading(command: String) {
+    TerminalSection(
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+        label = { TerminalSectionDefaults.Label("std-out") },
+    ) {
+        LoadingLine(command)
+    }
+}
+
+@Composable
+private fun LoadingLine(command: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+        Text(
+            command,
+            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        )
+    }
+}
+
+@Composable
+private fun TerminalError(message: String) {
+    val colors = MaterialTheme.colorScheme
+
+    TerminalSection(
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+        label = { TerminalSectionDefaults.Label("std-err") },
+        borderColor = colors.error,
+    ) {
+        Text(
+            "> $message",
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                color = colors.error,
+            ),
+        )
+    }
+}
+
 
 @Composable
 private fun PageInputContent(
-    state: PageLoad.Ready.Done.Input, events: EventFlow<PageEvent>
+    state: PageLoad.Ready.Done.Input, input: String, events: EventFlow<PageEvent>
 ) {
     Column(Modifier.fillMaxSize()) {
         OutlinedTextField(
-            value = state.query,
+            value = input,
+            label = { Text(state.query) },
             onValueChange = { events.tryEmit(OnInputChanged(it)) },
             trailingIcon = {
                 IconButton(
                     onClick = {
-                        events.tryEmit(Submit(""))
+                        events.tryEmit(Submit(state.page.baseUrl))
                     }) {
                     Icon(
                         Icons.Default.Done, contentDescription = null
@@ -375,16 +482,17 @@ private fun PageReadyContent(
     pageState: PageLoad.Ready, pageEvents: EventFlow<PageEvent>
 ) {
     val listState = rememberLazyListState()
-    val savedScrollPositions = retain { mutableMapOf<PageEntity, Int>() }
+    val savedScrollPositions = retain { mutableMapOf<Any, Int>() }
+    val pageId = pageState.page.id
+    val hasContent = pageState is PageLoad.Ready.Done.Content
 
-    LaunchedEffect(pageState.page) {
-        val lastScrollIdx = savedScrollPositions[pageState.page] ?: 0
-        launch {
-            listState.scrollToItem(lastScrollIdx)
-        }
+    // Restore only once there are items, or the empty list overwrites the saved index with 0
+    LaunchedEffect(pageId, hasContent) {
+        if (!hasContent) return@LaunchedEffect
+        listState.scrollToItem(savedScrollPositions[pageId] ?: 0)
 
         snapshotFlow { listState.firstVisibleItemIndex }.collectLatest {
-            savedScrollPositions[pageState.page] = it
+            savedScrollPositions[pageId] = it
         }
     }
 
@@ -491,42 +599,46 @@ private fun StdOutBlock(
         ) {
             val scrollToTopVisible by listState.sampleScrollingState()
 
-            LazyColumn(
-                state = listState
-            ) {
-                for ((node, key, contentType) in pageState.nodesOrNull.orEmpty()) {
-                    if (node is ContentNode.Line.Heading) {
-                        stickyHeader(key = key, contentType = contentType) {
-                            Surface(
-                                Modifier.fillMaxWidth(),
-                                color = MaterialTheme.colorScheme.surface.copy(
-                                    alpha = 0.78f
-                                )
-                            ) {
-                                node.RenderHeading()
-                            }
-                        }
-                    } else {
-                        item(key = key, contentType = contentType) {
-                            node.Render(
-                                events = events,
-                                recapture = {
-                                    recapId += 1
+            if (pageState is PageLoad.Ready.Loading) {
+                LoadingLine("$ fetch ${pageState.page.url}")
+            } else {
+                LazyColumn(
+                    state = listState
+                ) {
+                    for ((node, key, contentType) in pageState.nodesOrNull.orEmpty()) {
+                        if (node is ContentNode.Line.Heading) {
+                            stickyHeader(key = key, contentType = contentType) {
+                                Surface(
+                                    Modifier.fillMaxWidth(),
+                                    color = MaterialTheme.colorScheme.surface.copy(
+                                        alpha = 0.78f
+                                    )
+                                ) {
+                                    node.RenderHeading()
                                 }
-                            )
+                            }
+                        } else {
+                            item(key = key, contentType = contentType) {
+                                node.Render(
+                                    events = events,
+                                    recapture = {
+                                        recapId += 1
+                                    }
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            TerminalScrollToTop(
-                visible = scrollToTopVisible,
-                modifier = Modifier.align(Alignment.BottomCenter).offset { IntOffset(0, -12) },
-                onClick = {
-                    scope.launch {
-                        listState.animateScrollToItem(0)
-                    }
-                })
+                TerminalScrollToTop(
+                    visible = scrollToTopVisible,
+                    modifier = Modifier.align(Alignment.BottomCenter).offset { IntOffset(0, -12) },
+                    onClick = {
+                        scope.launch {
+                            listState.animateScrollToItem(0)
+                        }
+                    })
+            }
         }
         // This must be placed at the bottom so the content above is rendered first
         // in order to capture the image
@@ -592,11 +704,34 @@ private fun ContentNode.InternalError.RenderError() {
 
 @Composable
 private fun ContentNode.Error.RenderError() {
-    Text(
-        message, color = MaterialTheme.colorScheme.error
+    val colors = MaterialTheme.colorScheme
+    val mono = MaterialTheme.typography.bodyMedium.copy(
+        fontFamily = FontFamily.Monospace,
+        color = colors.onBackground,
     )
-}
 
+    TerminalSection(
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+        label = { TerminalSectionDefaults.Label("std-err") },
+        borderColor = colors.error,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("$ fetch: exit $status", style = mono.copy(color = colors.error))
+
+            Column {
+                Text("status  $status", style = mono)
+                Text("reason  $statusText", style = mono)
+            }
+
+            if (message.isNotBlank()) {
+                Text("> $message", style = mono.copy(color = colors.error))
+            }
+        }
+    }
+}
 @Composable
 private fun ContentNode.Line.Heading.RenderHeading() {
 

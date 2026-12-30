@@ -1,4 +1,3 @@
-import org.jetbrains.kotlin.compose.compiler.gradle.ComposeFeatureFlag
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -10,7 +9,6 @@ plugins {
     alias(libs.plugins.ksp)
     kotlin("plugin.serialization")
 }
-
 
 kotlin {
     listOf(
@@ -37,6 +35,10 @@ kotlin {
         namespace = "ios.silv.gembrowse.shared"
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
+
+        optimization {
+            minify = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -79,7 +81,8 @@ kotlin {
 
             implementation(libs.androidx.room3.runtime)
             implementation(libs.androidx.room3.paging)
-            implementation(libs.androidx.sqlite.bundled
+            implementation(
+                libs.androidx.sqlite.bundled
             )
             implementation(libs.coil.compose)
             implementation(libs.coil.network.ktor3)

@@ -4,6 +4,9 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.room3.RoomDatabase
 import ios.silv.libgemini.gemini.GeminiClient
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 
 /** Marks dependency injection system accessors, so direct access must be explicitly opted in. */
 @Suppress("ExperimentalAnnotationRetention")

@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -38,16 +40,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
@@ -55,6 +64,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
@@ -65,17 +75,22 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.tooling.preview.PreviewScreenSizes
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
+import io.ktor.util.collections.getValue
 import ios.silv.libgemini.gemini.suspendRunCatching
 import ios.silv.logcat.asLog
 import ios.silv.logcat.logcat
@@ -83,6 +98,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onEach
@@ -102,6 +118,10 @@ val LocalErrorHandler = compositionLocalOf<ErrorHandler> {
         override fun onError(error: Throwable) = logcat { error.asLog() }
     }
 }
+
+@Composable
+internal fun mono(color: Color = MaterialTheme.colorScheme.onBackground) =
+    MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, color = color)
 
 @OptIn(FlowPreview::class)
 @Composable
@@ -404,6 +424,8 @@ fun TerminalCheckBox(
     )
 }
 
+private val BorderWidth = 1.dp
+
 object TerminalSectionDefaults {
     val horizontalPadding = 4.dp
 
@@ -411,101 +433,99 @@ object TerminalSectionDefaults {
     fun Label(
         text: String,
         style: TextStyle = MaterialTheme.typography.labelLarge,
-        color: Color = MaterialTheme.colorScheme.background
     ) {
-        Surface(
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 2.dp),
+            style = style,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Horizontal span of the top border to leave undrawn, in px. */
+private class LabelGap {
+    var left by mutableIntStateOf(0)
+    var right by mutableIntStateOf(0)
+}
+
+private fun Modifier.terminalBorder(color: Color, gap: LabelGap) = drawWithContent {
+    drawContent()
+    val stroke = BorderWidth.roundToPx().toFloat()
+    clipRect(
+        left = gap.left.toFloat(),
+        top = 0f,
+        right = gap.right.toFloat(),
+        bottom = stroke,
+        clipOp = ClipOp.Difference
+    ) {
+        drawRect(
             color = color,
-            modifier = Modifier.wrapContentSize()
-        ) {
-            Text(
-                text = text,
-                modifier = Modifier.padding(horizontal = 2.dp),
-                style = style
-            )
-        }
+            topLeft = Offset(stroke / 2, stroke / 2),
+            size = Size(size.width - stroke, size.height - stroke),
+            style = Stroke(stroke)
+        )
     }
 }
 
 private class TerminalLayoutMeasurePolicy(
-    val labelOffset: DpOffset,
+    private val labelOffset: DpOffset,
+    private val gap: LabelGap,
 ) : MeasurePolicy {
 
     override fun MeasureScope.measure(
         measurables: List<Measurable>,
         constraints: Constraints
     ): MeasureResult {
-        require(measurables.size == 3) {
-            "Expected exactly 3 measurables: content, label, wrapper"
-        }
+        val (contentMeasurable, labelMeasurable, frameMeasurable) = measurables
 
-        val contentMeasurable = measurables[0]
-        val labelMeasurable = measurables[1]
-        val wrapperMeasurable = measurables[2]
+        val stroke = BorderWidth.roundToPx()
+        val labelX = labelOffset.x.roundToPx().coerceAtLeast(0)
+        val labelY = labelOffset.y.roundToPx().coerceAtLeast(0)
 
-        val labelPlaceable = labelMeasurable.measure(
-            constraints.copy(
-                minWidth = labelMeasurable.minIntrinsicWidth(constraints.maxHeight)
+        val label = labelMeasurable.measure(
+            Constraints(
+                maxWidth = if (constraints.hasBoundedWidth) {
+                    (constraints.maxWidth - labelX * 2).coerceAtLeast(0)
+                } else Constraints.Infinity
             )
         )
-        val availableContentHeight = if (constraints.hasBoundedHeight) {
-            (constraints.maxHeight - (labelPlaceable.height + labelPlaceable.height / 2)).coerceAtLeast(0)
-        } else {
-            Constraints.Infinity
-        }
 
-        val availableContentWidth = if (constraints.hasBoundedWidth) {
-            // -1 dp for border
-            (constraints.maxWidth).coerceAtLeast(0) - 1.dp.roundToPx()
-        } else {
-            Constraints.Infinity
-        }
+        val frameTop = labelY + label.height / 2
+        val contentTop = maxOf(labelY + label.height, frameTop + stroke)
+        val bottomInset = maxOf(label.height / 2, stroke)
 
-
-        val contentConstraints = constraints.copy(
-            minWidth = 0,
-            maxWidth = availableContentWidth,
-            minHeight = 0,
-            maxHeight = availableContentHeight
-        )
-
-        val contentPlaceable = contentMeasurable.measure(contentConstraints)
-        val layoutWidth = maxOf(
-            (labelOffset.x.roundToPx() * 2) + labelPlaceable.width,
-            contentPlaceable.width,
-            constraints.minWidth
-        )
-
-        val layoutHeight = maxOf(
-            labelOffset.y.roundToPx() +
-                    labelPlaceable.height + (labelPlaceable.height / 2) +
-                    contentPlaceable.height,
-            constraints.minHeight
-        )
-
-        val wrapperMaxHeight = (layoutHeight - labelPlaceable.height / 2).coerceAtLeast(0)
-        val wrapperConstraints = constraints.copy(
-            minWidth = 0,
-            minHeight = 0,
-            maxWidth = layoutWidth,
-            maxHeight = wrapperMaxHeight
-        )
-        val wrapperPlaceable = wrapperMeasurable.measure(wrapperConstraints)
-
-        return layout(layoutWidth, layoutHeight) {
-
-            wrapperPlaceable.place(
-                0,
-                layoutHeight - wrapperMaxHeight
+        val content = contentMeasurable.measure(
+            Constraints(
+                maxWidth = if (constraints.hasBoundedWidth) {
+                    (constraints.maxWidth - stroke * 2).coerceAtLeast(0)
+                } else Constraints.Infinity,
+                maxHeight = if (constraints.hasBoundedHeight) {
+                    (constraints.maxHeight - contentTop - bottomInset).coerceAtLeast(0)
+                } else Constraints.Infinity
             )
+        )
 
-            labelPlaceable.place(
-                labelOffset.x.roundToPx(),
-                labelOffset.y.roundToPx()
-            )
+        val width = constraints.constrainWidth(
+            maxOf(content.width + stroke * 2, label.width + labelX * 2)
+        )
+        val height = constraints.constrainHeight(contentTop + content.height + bottomInset)
 
-            contentPlaceable.place(
-                (layoutWidth  - contentPlaceable.width) / 2,
-                (layoutHeight + labelPlaceable.height / 2 - contentPlaceable.height) / 2
+        val frame = frameMeasurable.measure(
+            Constraints.fixed(width, (height - frameTop).coerceAtLeast(0))
+        )
+
+        return layout(width, height) {
+            // Set during placement, so intrinsic measurements can't overwrite it
+            gap.left = labelX
+            gap.right = labelX + label.width
+
+            frame.place(0, frameTop)
+            label.place(labelX, labelY)
+            content.place(
+                x = (width - content.width) / 2,
+                y = contentTop + (height - contentTop - bottomInset - content.height) / 2
             )
         }
     }
@@ -522,52 +542,93 @@ fun TerminalSectionButton(
     labelOffset: DpOffset = DpOffset(12.dp, 0.dp),
     content: @Composable () -> Unit
 ) {
-    val cc = MaterialTheme.colorScheme.contentColorFor(containerColor)
+    val contentColor = MaterialTheme.colorScheme.contentColorFor(containerColor)
+    val gap = remember { LabelGap() }
+
     Layout(
         modifier = modifier.minimumInteractiveComponentSize(),
         content = {
-            CompositionLocalProvider(
-                LocalContentColor provides cc
-            ) {
-                content()
+            Box {
+                CompositionLocalProvider(LocalContentColor provides contentColor) {
+                    content()
+                }
             }
-            label()
+            Box { label() }
             Box(
                 Modifier
-                    .fillMaxSize()
-                    .border(1.dp, borderColor)
                     .background(containerColor)
-                    .clickable(
-                        enabled = enabled,
-                        role = Role.Button
-                    ) {
-                        onClick()
-                    }
+                    .terminalBorder(borderColor, gap)
+                    .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             )
         },
-        measurePolicy = remember(labelOffset) {
-            TerminalLayoutMeasurePolicy(labelOffset)
+        measurePolicy = remember(labelOffset, gap) {
+            TerminalLayoutMeasurePolicy(labelOffset, gap)
         }
+    )
+}
+
+private const val CURSOR_BLINK_MS = 530L
+
+private const val TITLE_SUFFIX = " >\u00A0\u00A0"
+
+@Composable
+fun TerminalTitle(
+    title: String,
+    modifier: Modifier = Modifier,
+) {
+    val contentColor = LocalContentColor.current
+    val cursorColor = MaterialTheme.colorScheme.primary
+    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val cursorVisible = produceState(initialValue = true) {
+        while (true) {
+            delay(CURSOR_BLINK_MS.milliseconds)
+            value = !value
+        }
+    }
+    val title = remember(title) { title + TITLE_SUFFIX }
+
+    BasicText(
+        text = title,
+        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+        maxLines = 1,
+        softWrap = false,
+        color = { contentColor },
+        autoSize = TextAutoSize.StepBased(
+            maxFontSize = MaterialTheme.typography.titleLarge.fontSize
+        ),
+        onTextLayout = { textLayout = it },
+        modifier = modifier
+            .padding(end = 4.dp)
+            .drawWithContent {
+                drawContent()
+                val layout = textLayout ?: return@drawWithContent
+                if (cursorVisible.value) {
+                    val cursor = layout.getBoundingBox(title.lastIndex)
+                    drawRect(cursorColor, topLeft = cursor.topLeft, size = cursor.size)
+                }
+            }
     )
 }
 
 @Composable
 fun TerminalSection(
-    modifier: Modifier = Modifier,
     label: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
     borderColor: Color = MaterialTheme.colorScheme.primary,
     labelOffset: DpOffset = DpOffset(12.dp, 0.dp),
     content: @Composable () -> Unit
 ) {
+    val gap = remember { LabelGap() }
+
     Layout(
         modifier = modifier,
         content = {
-            content()
-            label()
-            Box(Modifier.fillMaxSize().border(1.dp, borderColor))
+            Box { content() }
+            Box { label() }
+            Box(Modifier.terminalBorder(borderColor, gap))
         },
-        measurePolicy = remember(labelOffset) {
-            TerminalLayoutMeasurePolicy(labelOffset)
+        measurePolicy = remember(labelOffset, gap) {
+            TerminalLayoutMeasurePolicy(labelOffset, gap)
         }
     )
 }

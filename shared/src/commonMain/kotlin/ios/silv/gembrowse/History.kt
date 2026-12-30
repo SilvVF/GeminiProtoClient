@@ -1,17 +1,14 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalCoroutinesApi::class)
+@file:OptIn(ExperimentalCoroutinesApi::class)
 
 package ios.silv.gembrowse
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.border
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,42 +16,28 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Tab
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
-import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateSetOf
 import androidx.compose.runtime.remember
@@ -65,18 +48,30 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateSet
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.fastForEach
-import androidx.compose.ui.util.fastForEachIndexed
+import androidx.compose.ui.window.Dialog
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
+import androidx.paging.InvalidatingPagingSourceFactory
+import androidx.paging.LoadState
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
+import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
@@ -86,25 +81,36 @@ import androidx.paging.insertSeparators
 import androidx.paging.map
 import io.ktor.http.Url
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.atStartOfDayIn
 import kotlinx.datetime.format
 import kotlinx.datetime.format.MonthNames
 import kotlinx.datetime.minus
+import kotlinx.datetime.plus
 import kotlinx.datetime.toLocalDateTime
+import kotlin.collections.emptyList
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
+
+// seq makes a second tap on the same day count as a new jump
+data class Jump(val date: LocalDate, val seq: Int)
 
 data class HistoryState(
     val query: String,
     val items: LazyPagingItems<UiHistoryModel>,
     val selected: SnapshotStateSet<Long>,
+    val days: List<DayCount>,
+    val jump: Jump?,
 )
 
 sealed interface HistoryEvent {
@@ -114,6 +120,7 @@ sealed interface HistoryEvent {
     data object DeleteMultiSelected : HistoryEvent
     data class DeleteItem(val item: UiHistoryModel.HistoryModel) : HistoryEvent
     data class DeleteTimeRange(val range: ClearHistoryRange) : HistoryEvent
+    data class JumpTo(val date: LocalDate) : HistoryEvent
 }
 
 sealed class UiHistoryModel {
@@ -144,87 +151,109 @@ sealed class UiHistoryModel {
             monthName(MonthNames.ENGLISH_FULL)
             chars(" ")
             day()
-            chars(",")
+            chars(", ")
             year()
+        }
+        val timeFormat = LocalDateTime.Format {
+            hour()
+            chars(":")
+            minute()
         }
     }
 }
 
-private fun formatDateString(visitTime: Long): String {
-    return Instant.fromEpochSeconds(visitTime)
-        .toLocalDateTime(TimeZone.currentSystemDefault())
-        .format(UiHistoryModel.dateFormat)
-}
+internal fun localDateTime(epochSeconds: Long): LocalDateTime =
+    Instant.fromEpochSeconds(epochSeconds).toLocalDateTime(UiHistoryModel.timeZone)
+
+private fun formatDateString(visitTime: Long): String =
+    localDateTime(visitTime).format(UiHistoryModel.dateFormat)
 
 private fun shouldSeparate(
     before: UiHistoryModel.HistoryModel,
     after: UiHistoryModel.HistoryModel,
-    timeZone: TimeZone = UiHistoryModel.timeZone,
-): Boolean {
-    val beforeInstant = Instant.fromEpochSeconds(before.visitedAt).toLocalDateTime(timeZone)
-    val afterInstant = Instant.fromEpochSeconds(after.visitedAt).toLocalDateTime(timeZone)
-
-    return beforeInstant.date != afterInstant.date
-}
+): Boolean =
+    localDateTime(before.visitedAt).date != localDateTime(after.visitedAt).date
 
 @OptIn(DependencyAccessor::class)
 @Composable
 fun historyPresenter(
     backStack: SnapshotStateStack<Route>,
     events: EventFlow<HistoryEvent>,
+    db: AppDatabase = commonDeps.database,
     historyDao: HistoryDao = commonDeps.historyDao,
 ): HistoryState {
 
     val scope = rememberRetainedCoroutineScope()
     var query by retain { mutableStateOf("") }
     val selectedIds = retain { mutableStateSetOf<Long>() }
+    var jump by retain { mutableStateOf<Jump?>(null) }
 
-    val pagingDataFlow = retain {
-        snapshotFlow { query }
-            .map { escapeLike(query).trim() }
-            .distinctUntilChanged()
-            .flatMapLatest { query ->
-                Pager(
-                    config = PagingConfig(500),
-                    pagingSourceFactory = {
-                        historyDao.pagingVisitsMatching(query)
-                    }
-                ).flow
+
+    val pagingItems = key(jump) {
+        val flow: Flow<PagingData<UiHistoryModel>> = retain {
+            // exclusive upper bound: the start of the following day
+            val initialKey = jump?.let {
+                VisitKey(
+                    visitedAt = it.date.plus(1, DateTimeUnit.DAY)
+                        .atStartOfDayIn(UiHistoryModel.timeZone).epochSeconds,
+                    visitId = Long.MIN_VALUE,
+                )
             }
-            .map { pagingData ->
-                pagingData.map { visitRow ->
-                    UiHistoryModel.HistoryModel(visitRow)
+            snapshotFlow { query }
+                .map { escapeLike(it.trim()) }
+                .distinctUntilChanged()
+                .flatMapLatest { escaped: String ->
+                    channelFlow {
+                        val factory = InvalidatingPagingSourceFactory {
+                            VisitPagingSource(historyDao, escaped)
+                        }
+
+                        launch {
+                            db.visitChanges().collect { _: Set<String> -> factory.invalidate() }
+                        }
+
+                        Pager<VisitKey, VisitRow>(
+                            initialKey = initialKey,
+                            config = PagingConfig(pageSize = 50),
+                            pagingSourceFactory = { factory() },
+                        ).flow.collect { page: PagingData<VisitRow> -> send(page) }
+                    }
                 }
-                    .insertSeparators { before, after ->
+                .map { pagingData: PagingData<VisitRow> ->
+                    val models = pagingData.map { visitRow -> UiHistoryModel.HistoryModel(visitRow) }
+                    models.insertSeparators { before, after ->
                         when {
-                            before == null -> if (after != null) {
-                                UiHistoryModel.SeparatorModel(
-                                    date = formatDateString(after.visitedAt)
-                                )
-                            } else {
-                                null
-                            }
+                            before == null ->
+                                after?.let {
+                                    UiHistoryModel.SeparatorModel(
+                                        date = formatDateString(it.visitedAt)
+                                    )
+                                }
 
                             after == null -> UiHistoryModel.SeparatorModel("end of history")
-                            shouldSeparate(before, after) -> {
-                                UiHistoryModel.SeparatorModel(
-                                    date = formatDateString(after.visitedAt)
-                                )
-                            }
+
+                            shouldSeparate(before, after) ->
+                                UiHistoryModel.SeparatorModel(date = formatDateString(after.visitedAt))
 
                             else -> null
                         }
                     }
-            }
-            .cachedIn(scope)
+                }
+                .cachedIn(scope)
+        }
+        flow.collectAsLazyPagingItems()
     }
 
-    val pagingItems = pagingDataFlow.collectAsLazyPagingItems()
-
+    val days by retain {
+        snapshotFlow { query }
+            .map { escapeLike(it.trim()) }
+            .distinctUntilChanged()
+            .flatMapLatest { historyDao.observeDayCounts(it) }
+            .map { rows -> rows.map { DayCount(LocalDate.parse(it.day), it.count) } }
+    }.collectAsState(emptyList())
 
     EventEffect(events) { event ->
         when (event) {
-            is HistoryEvent.UpdateQuery -> query = event.text
             is HistoryEvent.MultiSelectItem -> {
                 if (!selectedIds.add(event.item.visitId)) {
                     selectedIds.remove(event.item.visitId)
@@ -242,16 +271,23 @@ fun historyPresenter(
             }
 
             is HistoryEvent.DeleteTimeRange -> {
-                val (to, from) = event.range.getToFrom()
-                historyDao.clearRange(to, from)
+                val (from, to) = event.range.getFromTo()
+                historyDao.clearRange(from, to)
             }
+            is HistoryEvent.UpdateQuery -> {
+                query = event.text
+                jump = null
+            }
+            is HistoryEvent.JumpTo -> jump = Jump(event.date, (jump?.seq ?: 0) + 1)
         }
     }
 
     return HistoryState(
         query = query,
         items = pagingItems,
-        selected = selectedIds
+        selected = selectedIds,
+        days = days,
+        jump = jump
     )
 }
 
@@ -264,41 +300,35 @@ fun HistoryScreen(
     var topBarState by retain { mutableStateOf(TopBarState.Default) }
     var showClearTimeRangeDialog by retain { mutableStateOf(false) }
 
-    val handleBack = { barState: TopBarState ->
-        when (barState) {
+    val listState = key(state.jump) { rememberLazyListState() }
+
+    val currentDate by remember(listState, state.items) {
+        derivedStateOf {
+            (listState.firstVisibleItemIndex until state.items.itemCount)
+                .firstNotNullOfOrNull { state.items.peek(it) as? UiHistoryModel.HistoryModel }
+                ?.let { localDateTime(it.visitedAt).date }
+        }
+    }
+
+    fun handleBack() {
+        when (topBarState) {
             TopBarState.Default -> backStack.pop()
             TopBarState.Edit -> {
                 events.tryEmit(HistoryEvent.ResetSelect)
                 topBarState = TopBarState.Default
             }
 
-            TopBarState.Search -> topBarState = TopBarState.Default
-        }
-    }
-    val handleItemSelect = { barState: TopBarState, item: UiHistoryModel.HistoryModel ->
-        when (barState) {
-            TopBarState.Default,
             TopBarState.Search -> {
+                events.tryEmit(HistoryEvent.UpdateQuery(""))
+                topBarState = TopBarState.Default
             }
-
-            TopBarState.Edit -> events.tryEmit(HistoryEvent.MultiSelectItem(item))
-        }
-    }
-    val handleDelete = { barState: TopBarState ->
-        when (barState) {
-            TopBarState.Default,
-            TopBarState.Search -> showClearTimeRangeDialog = true
-
-            TopBarState.Edit -> events.tryEmit(HistoryEvent.DeleteMultiSelected)
         }
     }
 
     NavigationBackHandler(
         state = rememberNavigationEventState(currentInfo = NavigationEventInfo.None),
-        isBackEnabled = backStack.canPop,
-        onBackCompleted = {
-            handleBack(topBarState)
-        },
+        isBackEnabled = topBarState != TopBarState.Default || backStack.canPop,
+        onBackCompleted = { handleBack() },
     )
 
     if (showClearTimeRangeDialog) {
@@ -313,22 +343,22 @@ fun HistoryScreen(
 
     Scaffold(
         topBar = {
-            HistoryTopAppBar(
-                onSearchSelected = {
-                    topBarState = TopBarState.Search
-                },
-                onDeleteSelected = {
-                    handleDelete(topBarState)
-                },
+            HistoryTopBar(
+                topBarState = topBarState,
                 query = state.query,
-                onQueryChange = { query ->
-                    events.tryEmit(HistoryEvent.UpdateQuery(query))
-                },
-                onBack = {
-                    handleBack(topBarState)
-                },
                 selected = state.selected.size,
-                topBarState = topBarState
+                onBack = { handleBack() },
+                onSearchSelected = { topBarState = TopBarState.Search },
+                onQueryChange = { events.tryEmit(HistoryEvent.UpdateQuery(it)) },
+                onShareSelected = { /* TODO: share selected visits */ },
+                onDeleteSelected = {
+                    if (topBarState == TopBarState.Edit) {
+                        events.tryEmit(HistoryEvent.DeleteMultiSelected)
+                        topBarState = TopBarState.Default
+                    } else {
+                        showClearTimeRangeDialog = true
+                    }
+                },
             )
         },
         contentWindowInsets = ScaffoldDefaults.contentWindowInsets.only(
@@ -340,101 +370,90 @@ fun HistoryScreen(
             modifier = Modifier.padding(paddingValues),
             navBlock = {
                 TerminalSection(
-                    label = {
-                        TerminalSectionDefaults.Label("nav")
-                    }
+                    label = { TerminalSectionDefaults.Label("nav") }
                 ) {
-                    Column(Modifier.fillMaxSize()) {
-
-                    }
+                    HistoryNav(
+                        lazyListState = listState,
+                        days = state.days,
+                        current = currentDate,
+                        onJump = { events.tryEmit(HistoryEvent.JumpTo(it)) },
+                    )
                 }
             },
             stdOutBlock = {
-                LazyColumn {
-                    items(
-                        count = state.items.itemCount,
-                        key = state.items.itemKey { item ->
-                            when (item) {
-                                is UiHistoryModel.HistoryModel -> "visit-${item.visitId}"
-                                is UiHistoryModel.SeparatorModel -> "header-${item.date}"
-                            }
+                TerminalSection(
+                    label = { TerminalSectionDefaults.Label("std-out") }
+                ) {
+                    HistoryList(
+                        state = state,
+                        editing = topBarState == TopBarState.Edit,
+                        onSelect = { events.tryEmit(HistoryEvent.MultiSelectItem(it)) },
+                        onStartEditing = {
+                            topBarState = TopBarState.Edit
+                            events.tryEmit(HistoryEvent.MultiSelectItem(it))
                         },
-                        contentType = state.items.itemContentType { item ->
-                            when (item) {
-                                is UiHistoryModel.HistoryModel -> "visit"
-                                is UiHistoryModel.SeparatorModel -> "header"
-                            }
-                        },
-                    ) { idx ->
-                        when (val historyItem = state.items[idx]) {
-                            null -> Unit
-                            is UiHistoryModel.SeparatorModel -> {
-                                Text(
-                                    historyItem.date,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    modifier = Modifier.padding(4.dp)
-                                )
-                            }
-
-                            is UiHistoryModel.HistoryModel -> {
-                                HistoryListItem(
-                                    item = historyItem,
-                                    onLongClick = {
-                                        topBarState = TopBarState.Edit
-                                        handleItemSelect(topBarState, historyItem)
-                                    },
-                                    onCloseClick = {
-                                        events.tryEmit(HistoryEvent.DeleteItem(historyItem))
-                                    },
-                                    onClick = {
-                                        handleItemSelect(topBarState, historyItem)
-                                    },
-                                    selected = topBarState == TopBarState.Edit &&
-                                            state.selected.contains(historyItem.visitId),
-                                )
-                            }
-                        }
-                    }
+                        onDelete = { events.tryEmit(HistoryEvent.DeleteItem(it)) },
+                    )
                 }
             },
         )
     }
 }
 
-@Preview
 @Composable
-private fun PreviewHistoryListItem() {
-    val item = remember {
-        UiHistoryModel.HistoryModel(
-            visitId = 0,
-            visitedAt = Clock.System.now().epochSeconds,
-            historyId = 1,
-            url = "gemini//geminiprotocol.net/x/s/z",
-            title = "tab title thing"
-        )
+private fun HistoryList(
+    state: HistoryState,
+    editing: Boolean,
+    onSelect: (UiHistoryModel.HistoryModel) -> Unit,
+    onStartEditing: (UiHistoryModel.HistoryModel) -> Unit,
+    onDelete: (UiHistoryModel.HistoryModel) -> Unit,
+) {
+    if (state.items.itemCount == 0 && state.items.loadState.refresh is LoadState.NotLoading) {
+        Box(Modifier.fillMaxSize().padding(12.dp)) {
+            Text(
+                text = if (state.query.isBlank()) {
+                    "# no history yet. pages you visit show up here."
+                } else {
+                    "grep: no matches for \"${state.query}\""
+                },
+                style = mono(MaterialTheme.colorScheme.onSurfaceVariant),
+            )
+        }
+        return
     }
-    val itemNoTitle = remember {
-        UiHistoryModel.HistoryModel(
-            visitId = 0,
-            visitedAt = Clock.System.now().epochSeconds,
-            historyId = 1,
-            url = "gemini://geminiprotocol.net/x/s/z",
-            title = null
-        )
-    }
-    MaterialTheme {
-        Surface {
-            Column {
-                listOf(item, itemNoTitle).fastForEachIndexed { i, item ->
-                    HistoryListItem(
-                        item,
-                        onClick = {},
-                        onLongClick = {},
-                        onCloseClick = {},
-                        selected = (i % 2) == 0,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(
+            count = state.items.itemCount,
+            key = state.items.itemKey { item ->
+                when (item) {
+                    is UiHistoryModel.HistoryModel -> "visit-${item.visitId}"
+                    is UiHistoryModel.SeparatorModel -> "header-${item.date}"
                 }
+            },
+            contentType = state.items.itemContentType { item ->
+                when (item) {
+                    is UiHistoryModel.HistoryModel -> "visit"
+                    is UiHistoryModel.SeparatorModel -> "header"
+                }
+            },
+        ) { idx ->
+            when (val item = state.items[idx]) {
+                null -> Unit
+                is UiHistoryModel.SeparatorModel -> Text(
+                    text = "# ${item.date}",
+                    style = mono(MaterialTheme.colorScheme.secondary),
+                    modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp)
+                )
+
+                is UiHistoryModel.HistoryModel -> HistoryListItem(
+                    item = item,
+                    editing = editing,
+                    selected = editing && item.visitId in state.selected,
+                    onClick = { if (editing) onSelect(item) },
+                    onLongClick = { if (!editing) onStartEditing(item) },
+                    onCloseClick = { onDelete(item) },
+                )
             }
         }
     }
@@ -443,68 +462,52 @@ private fun PreviewHistoryListItem() {
 @Composable
 private fun HistoryListItem(
     item: UiHistoryModel.HistoryModel,
-    onLongClick: () -> Unit,
-    onClick: () -> Unit,
-    onCloseClick: () -> Unit,
+    editing: Boolean,
     selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onCloseClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val time = remember(item.visitedAt) {
+        localDateTime(item.visitedAt).format(UiHistoryModel.timeFormat)
+    }
+
     Row(
         modifier = modifier
-            .combinedClickable(
-                onLongClick = onLongClick,
-                onClick = onClick
+            .fillMaxWidth()
+            .background(
+                if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
             )
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(start = 12.dp, top = 6.dp, bottom = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (selected) {
-            FilledIconButton(
-                onClick = onClick,
-                modifier = Modifier.size(38.dp),
-            ) {
-                Icon(
-                    Icons.Filled.Check,
-                    contentDescription = null,
-                )
-            }
-        } else {
-            Icon(
-                modifier = Modifier.size(38.dp),
-                imageVector = Icons.Filled.Tab,
-                contentDescription = null,
-            )
-        }
-        Spacer(Modifier.width(16.dp))
-        Column(
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.Start,
-            modifier = Modifier.weight(1f)
-        ) {
+        Text(
+            text = if (editing) {
+                if (selected) "[x]" else "[ ]"
+            } else {
+                time
+            },
+            style = mono(MaterialTheme.colorScheme.primary),
+        )
+        Column(Modifier.weight(1f)) {
             Text(
                 text = item.title ?: item.hostName(),
-                style = MaterialTheme.typography.titleMedium,
+                style = mono(),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = item.url,
-                style = MaterialTheme.typography.labelMedium,
+                style = mono(MaterialTheme.colorScheme.onSurfaceVariant),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Spacer(Modifier.width(2.dp))
-        if (!selected) {
-            IconButton(
-                onClick = onCloseClick
-            ) {
-                Icon(
-                    Icons.Filled.Close,
-                    contentDescription = null,
-                )
-            }
+        if (!editing) {
+            TextAction("x", "Remove from history", onCloseClick)
         }
     }
 }
@@ -514,7 +517,7 @@ enum class ClearHistoryRange(val label: String) {
     TodayAndYesterday("Today and yesterday"),
     Everything("Everything");
 
-    fun getToFrom(): Pair<Long, Long> {
+    fun getFromTo(): Pair<Long, Long> {
         val zone = TimeZone.currentSystemDefault()
         val now = Clock.System.now()
         val today = now.toLocalDateTime(zone).date
@@ -534,22 +537,17 @@ enum class ClearHistoryRange(val label: String) {
 private fun ClearHistoryDialog(
     onDismiss: () -> Unit,
     onConfirm: (ClearHistoryRange) -> Unit,
-    modifier: Modifier = Modifier,
     initialRange: ClearHistoryRange = ClearHistoryRange.LastHour,
 ) {
     var selected by rememberSaveable { mutableStateOf(initialRange) }
 
-    AlertDialog(
-        modifier = modifier
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.primary
-            ),
-        onDismissRequest = onDismiss,
-        title = { Text("Clear history") },
-        shape = RectangleShape,
-        text = {
-            Column(Modifier.selectableGroup()) {
+    Dialog(onDismissRequest = onDismiss) {
+        TerminalSection(
+            modifier = Modifier.background(MaterialTheme.colorScheme.background),
+            label = { TerminalSectionDefaults.Label("rm -r history") },
+            borderColor = MaterialTheme.colorScheme.primary,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(12.dp).selectableGroup()) {
                 ClearHistoryRange.entries.forEach { range ->
                     Row(
                         modifier = Modifier
@@ -565,47 +563,18 @@ private fun ClearHistoryDialog(
                             checked = range == selected,
                             onCheckedChange = { selected = range }
                         )
-                        Box(Modifier.weight(1f)) {
-                            Text(range.label)
-                        }
+                        Text(range.label, style = mono(), modifier = Modifier.weight(1f))
                     }
                 }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(selected) }) {
-                Text("Clear")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
-}
-
-
-@Preview
-@Composable
-private fun PreviewHistoryTopAppBar() {
-    var topBarState by remember { mutableStateOf(TopBarState.Default) }
-    MaterialTheme {
-        HistoryTopAppBar(
-            query = "",
-            onSearchSelected = { topBarState = TopBarState.Search },
-            onDeleteSelected = {},
-            onQueryChange = {},
-            onBack = {
-                when (topBarState) {
-                    TopBarState.Default -> Unit
-                    TopBarState.Edit -> topBarState = TopBarState.Default
-                    TopBarState.Search -> topBarState = TopBarState.Default
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextAction("[cancel]", "Cancel", onDismiss)
+                    TextAction("[clear]", "Clear history", { onConfirm(selected) })
                 }
-            },
-            selected = 10,
-            topBarState = topBarState,
-        )
+            }
+        }
     }
 }
 
@@ -615,53 +584,193 @@ private enum class TopBarState {
     Search
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HistoryTopAppBar(
-    onSearchSelected: () -> Unit,
-    onDeleteSelected: () -> Unit,
-    onBack: () -> Unit,
-    onQueryChange: (String) -> Unit,
+private fun HistoryTopBar(
+    topBarState: TopBarState,
     query: String,
     selected: Int,
-    topBarState: TopBarState,
+    onBack: () -> Unit,
+    onSearchSelected: () -> Unit,
+    onQueryChange: (String) -> Unit,
+    onShareSelected: () -> Unit,
+    onDeleteSelected: () -> Unit,
 ) {
-    Surface(
-        color = animateColorAsState(
-            targetValue = when (topBarState) {
-                TopBarState.Default -> MaterialTheme.colorScheme.background
-                TopBarState.Edit -> MaterialTheme.colorScheme.secondaryContainer
-                TopBarState.Search -> MaterialTheme.colorScheme.surface
+    Surface(color = MaterialTheme.colorScheme.background) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(TopAppBarDefaults.windowInsets)
+                .padding(4.dp)
+                .height(TopAppBarDefaults.TopAppBarExpandedHeight),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BarButton(
+                label = if (topBarState == TopBarState.Edit) "cancel" else "cd ..",
+                glyph = "<-",
+                description = "Back",
+                onClick = onBack,
+            )
+            when (topBarState) {
+                TopBarState.Default -> {
+                    Box(Modifier.weight(1f)) { TerminalTitle("History") }
+                    BarButton("grep", "/", "Search history", onSearchSelected)
+                    BarButton("rm", "-r", "Clear history", onDeleteSelected)
+                }
+
+                TopBarState.Edit -> {
+                    Text(
+                        text = "$selected selected",
+                        style = mono(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    BarButton("share", ">>", "Share selected", onShareSelected)
+                    BarButton("rm", "-f", "Delete selected", onDeleteSelected)
+                }
+
+                TopBarState.Search -> SearchField(
+                    query = query,
+                    onQueryChange = onQueryChange,
+                    modifier = Modifier.weight(1f),
+                )
             }
-        ).value
+        }
+    }
+}
+
+@Composable
+private fun SearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    TerminalSection(
+        modifier = modifier,
+        label = { TerminalSectionDefaults.Label("grep") },
+        borderColor = MaterialTheme.colorScheme.primary,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("> ", style = mono(MaterialTheme.colorScheme.primary))
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
+                singleLine = true,
+                textStyle = mono(),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.None,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Search,
+                ),
+                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+            )
+            if (query.isNotEmpty()) {
+                TextAction("^C", "Clear search", { onQueryChange("") })
+            }
+        }
+    }
+}
+
+@Composable
+private fun BarButton(
+    label: String,
+    glyph: String,
+    description: String,
+    onClick: () -> Unit,
+) {
+    TerminalSectionButton(
+        label = { TerminalSectionDefaults.Label(label) },
+        onClick = onClick,
     ) {
         Box(
+            modifier = Modifier
+                .size(40.dp)
+                .semantics { contentDescription = description },
             contentAlignment = Alignment.Center,
         ) {
-            AnimatedContent(topBarState) { state ->
-                when (state) {
-                    TopBarState.Default,
-                    TopBarState.Edit -> {
-                        NavigationAppBar(
-                            onBack = onBack,
-                            onSearchSelected = onSearchSelected,
-                            onDeleteSelected = onDeleteSelected,
-                            selected = selected,
-                            editing = state == TopBarState.Edit
-                        )
-                    }
+            Text(
+                text = glyph,
+                style = mono(MaterialTheme.colorScheme.primary),
+                modifier = Modifier.clearAndSetSemantics {},
+            )
+        }
+    }
+}
 
-                    TopBarState.Search -> {
-                        VoiceSearchField(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .windowInsetsPadding(TopAppBarDefaults.windowInsets)
-                                .padding(4.dp)
-                                .height(TopAppBarDefaults.TopAppBarExpandedHeight),
-                            query = query,
-                            onQueryChange = onQueryChange,
-                            onSearch = {},
-                            onVoiceClick = {}
+@Composable
+fun TextAction(text: String, description: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description }
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, style = mono(), modifier = Modifier.clearAndSetSemantics {})
+    }
+}
+
+data class DayCount(val date: LocalDate, val count: Int)
+
+private fun LocalDate.monthKey() = "$year-${month.name}"
+
+@Composable
+fun HistoryNav(
+    days: List<DayCount>,
+    current: LocalDate?,
+    onJump: (LocalDate) -> Unit,
+    lazyListState: LazyListState,
+) {
+    val today = Clock.System.now().toLocalDateTime(UiHistoryModel.timeZone).date
+    val yesterday = today.minus(1, DateTimeUnit.DAY)
+    // newline separated so it can be saved
+    var expanded by rememberSaveable { mutableStateOf("") }
+    val open = expanded.split('\n').toSet()
+
+    LazyColumn(
+        state = lazyListState,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        item { NavRow("~/history") }
+        days.groupBy { it.date.monthKey() }.forEach { (month, entries) ->
+            val first = entries.first().date
+            val thisMonth = first.monthKey() == today.monthKey()
+            if (!thisMonth) {
+                item(key = month) {
+                    val year = if (first.year == today.year) "" else " ${first.year}"
+                    NavRow(
+                        name = "${first.month.name.take(3).lowercase()}$year/",
+                        count = entries.sumOf { it.count },
+                        selected = month !in open && current?.monthKey() == month,
+                        onClick = {
+                            val next = if (month in open) open - month else open + month
+                            expanded = next.joinToString("\n")
+                        },
+                    )
+                }
+            }
+            if (thisMonth || month in open) {
+                entries.forEach { (date, count) ->
+                    item(key = date.toString()) {
+                        NavRow(
+                            name = when (date) {
+                                today -> "today/"
+                                yesterday -> "yest/"
+                                else -> "${date.dayOfWeek.name.take(3).lowercase()} ${date.day}/"
+                            },
+                            count = count,
+                            selected = date == current,
+                            onClick = { onJump(date) },
                         )
                     }
                 }
@@ -671,145 +780,65 @@ private fun HistoryTopAppBar(
 }
 
 @Composable
-private fun NavigationAppBar(
-    onSearchSelected: () -> Unit,
-    onDeleteSelected: () -> Unit,
-    onBack: () -> Unit,
-    selected: Int,
-    editing: Boolean,
+private fun NavRow(
+    name: String,
+    count: Int? = null,
+    selected: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
-    val contentColor = LocalContentColor.current
-    TopAppBar(
-        title = {
-            if (editing) {
-                Text("$selected selected")
-            } else {
-                BasicText(
-                    text = "History >",
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    modifier = Modifier.padding(end = 4.dp),
-                    color = { contentColor },
-                    autoSize = TextAutoSize.StepBased(
-                        maxFontSize = MaterialTheme.typography.titleLarge.fontSize
-                    )
-                )
-            }
-        },
-        navigationIcon = {
-            TerminalSectionButton(
-                modifier = Modifier
-                    .padding(start = 4.dp),
-                label = {
-                    TerminalSectionDefaults.Label(
-                        if (editing) "cancel" else "cd .."
-                    )
-                },
-                onClick = onBack
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = null,
-                )
-            }
-        },
-        actions = {
-            if (editing) {
-                TerminalSectionButton(
-                    modifier = Modifier
-                        .padding(start = 4.dp),
-                    label = {
-                        TerminalSectionDefaults.Label("share")
-                    },
-                    onClick = onSearchSelected
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Share,
-                        contentDescription = null,
-                    )
-                }
-                TerminalSectionButton(
-                    modifier = Modifier
-                        .padding(start = 4.dp),
-                    label = {
-                        TerminalSectionDefaults.Label("opts")
-                    },
-                    onClick = onDeleteSelected
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Menu,
-                        contentDescription = null,
-                    )
-                }
-            } else {
-                TerminalSectionButton(
-                    modifier = Modifier
-                        .padding(start = 4.dp),
-                    label = {
-                        TerminalSectionDefaults.Label("search")
-                    },
-                    onClick = onSearchSelected
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null,
-                    )
-                }
-                TerminalSectionButton(
-                    modifier = Modifier
-                        .padding(start = 4.dp),
-                    label = {
-                        TerminalSectionDefaults.Label("rm")
-                    },
-                    onClick = onDeleteSelected
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Delete,
-                        contentDescription = null,
-                    )
-                }
-            }
+    val color = if (selected) MaterialTheme.colorScheme.primary
+    else MaterialTheme.colorScheme.onBackground
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(onClick = onClick).minimumInteractiveComponentSize()
+                } else Modifier
+            )
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text((if (selected) "> " else "  ") + name, style = mono(color), maxLines = 1)
+        if (count != null) {
+            Text("$count", style = mono(MaterialTheme.colorScheme.onSurfaceVariant))
         }
-    )
+    }
 }
 
-
-@OptIn(ExperimentalMaterial3Api::class)
+@Preview
 @Composable
-private fun VoiceSearchField(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    onSearch: (String) -> Unit,
-    onVoiceClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    placeholder: String = "Search history",
-) {
-    Surface(
-        modifier = modifier,
-        shape = SearchBarDefaults.inputFieldShape,
-        tonalElevation = SearchBarDefaults.TonalElevation,
-        shadowElevation = SearchBarDefaults.ShadowElevation,
-    ) {
-        SearchBarDefaults.InputField(
-            query = query,
-            onQueryChange = onQueryChange,
-            onSearch = onSearch,
-            expanded = false,
-            onExpandedChange = {},
-            placeholder = { Text(placeholder) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            trailingIcon = {
-                Row {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { onQueryChange("") }) {
-                            Icon(Icons.Default.Clear, contentDescription = "Clear")
-                        }
-                    }
-                    IconButton(onClick = onVoiceClick) {
-                        Icon(Icons.Default.Mic, contentDescription = "Voice input")
-                    }
-                }
-            },
+private fun PreviewHistoryListItem() {
+    val item = remember {
+        UiHistoryModel.HistoryModel(
+            visitId = 0,
+            visitedAt = Clock.System.now().epochSeconds,
+            historyId = 1,
+            url = "gemini://geminiprotocol.net/x/s/z",
+            title = "tab title thing"
         )
+    }
+    MaterialTheme {
+        Surface {
+            Column {
+                HistoryListItem(
+                    item,
+                    editing = false,
+                    selected = false,
+                    onClick = {},
+                    onLongClick = {},
+                    onCloseClick = {}
+                )
+                HistoryListItem(
+                    item,
+                    editing = false,
+                    selected = false,
+                    onClick = {},
+                    onLongClick = {},
+                    onCloseClick = {}
+                )
+            }
+        }
     }
 }
